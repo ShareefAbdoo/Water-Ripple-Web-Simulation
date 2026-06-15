@@ -1,0 +1,702 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
+<title>Water — WebGL2 Ripple Simulation</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; height: 100%;
+    background: #05070d;
+    color: #cfe3ff;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    overflow: hidden;
+  }
+  #stage {
+    position: fixed; inset: 0;
+    display: flex; align-items: center; justify-content: center;
+    background: radial-gradient(circle at 50% 40%, #0b1426 0%, #05070d 70%);
+  }
+  canvas#gl {
+    width: min(92vw, 92vh);
+    height: min(92vw, 92vh);
+    display: block;
+    border-radius: 10px;
+    box-shadow: 0 20px 80px -20px rgba(0,0,0,0.9), 0 0 0 1px rgba(120,170,255,0.08);
+    touch-action: none;        /* let pointer events drive the sim, no scroll */
+    cursor: crosshair;
+    image-rendering: auto;
+  }
+  .panel {
+    position: fixed;
+    font-size: 12px;
+    line-height: 1.55;
+    color: #9fb8df;
+    background: rgba(8, 14, 28, 0.55);
+    border: 1px solid rgba(120,170,255,0.10);
+    backdrop-filter: blur(6px);
+    border-radius: 8px;
+    padding: 10px 12px;
+    user-select: none;
+    pointer-events: none;
+  }
+  #legend { left: 16px; bottom: 16px; max-width: 300px; }
+  #legend b { color: #e6f0ff; font-weight: 600; }
+  #legend kbd {
+    color: #bcd3ff; background: rgba(120,170,255,0.12);
+    border: 1px solid rgba(120,170,255,0.18);
+    border-radius: 4px; padding: 0 5px; font-size: 11px;
+  }
+  #title { left: 16px; top: 16px; }
+  #title h1 { margin: 0; font-size: 13px; letter-spacing: 0.18em; color: #e6f0ff; font-weight: 600; }
+  #title small { color: #7c97c4; font-size: 11px; }
+  #status { right: 16px; top: 16px; text-align: right; min-width: 130px; }
+  #status .on  { color: #7ee0ff; }
+  #status .off { color: #46587a; }
+  #error {
+    position: fixed; inset: 0; display: none;
+    align-items: center; justify-content: center; text-align: center;
+    padding: 24px; font-size: 15px; color: #ffd7d7; background: #0b0e16;
+  }
+</style>
+</head>
+<body>
+  <div id="stage">
+    <canvas id="gl"></canvas>
+  </div>
+
+  <div class="panel" id="title">
+    <h1>WATER</h1>
+    <small>WebGL2 ripple field</small>
+  </div>
+
+  <div class="panel" id="status">
+    rain <span id="s-rain" class="off">off</span><br>
+    oil <span id="s-oil" class="off">off</span><br>
+    wormhole <span id="s-worm" class="off">off</span><br>
+    freeze <span id="s-freeze" class="off">off</span><br>
+    chromatic <span id="s-chrom" class="on">on</span>
+  </div>
+
+  <div class="panel" id="legend">
+    <b>Click / drag</b> the surface to make waves<br>
+    <kbd>R</kbd> rain &nbsp; <kbd>O</kbd> oil slick &nbsp; <kbd>W</kbd> wormhole (hold)<br>
+    <kbd>Space</kbd> freeze &nbsp; <kbd>C</kbd> chromatic aberration
+  </div>
+
+  <div id="error"></div>
+
+<script>
+"use strict";
+(function () {
+  const canvas = document.getElementById("gl");
+  const errorEl = document.getElementById("error");
+
+  function fatal(msg) {
+    errorEl.textContent = msg;
+    errorEl.style.display = "flex";
+    canvas.style.display = "none";
+  }
+
+  // --- WebGL2 context + extension checks ------------------------------------
+  const gl = canvas.getContext("webgl2", { antialias: false, alpha: false, premultipliedAlpha: false });
+  if (!gl) {
+    fatal("This simulation requires WebGL2. Try Chrome or Firefox.");
+    return;
+  }
+
+  // Prefer float32 render targets; fall back to RGBA16F when unavailable.
+  const extFloat = gl.getExtension("EXT_color_buffer_float");
+  let STATE_INTERNAL, STATE_TYPE, FLOAT_LABEL;
+  if (extFloat) {
+    STATE_INTERNAL = gl.RGBA32F; STATE_TYPE = gl.FLOAT; FLOAT_LABEL = "RGBA32F (float32)";
+  } else {
+    gl.getExtension("EXT_color_buffer_half_float"); // enables RGBA16F as a render target
+    STATE_INTERNAL = gl.RGBA16F; STATE_TYPE = gl.HALF_FLOAT; FLOAT_LABEL = "RGBA16F (half-float fallback)";
+  }
+
+  // --- Resolution (device category only; static for the session) ------------
+  const isMobile = navigator.maxTouchPoints > 0;
+  const RES = isMobile ? 256 : 512;
+  canvas.width = RES;
+  canvas.height = RES;
+
+  // --- Simulation constants -------------------------------------------------
+  const WAVE_C = 0.5;        // CFL: keep <= 0.7
+  const DAMPING = 0.99;
+  const TEXEL = 1.0 / RES;
+
+  // ==========================================================================
+  // Shader helpers — log compile/link errors loudly (otherwise: silent black).
+  // ==========================================================================
+  function addLineNumbers(src) {
+    return src.split("\n").map((l, i) => String(i + 1).padStart(3, " ") + " | " + l).join("\n");
+  }
+  function compileShader(type, src) {
+    const sh = gl.createShader(type);
+    gl.shaderSource(sh, src);
+    gl.compileShader(sh);
+    if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+      const kind = type === gl.VERTEX_SHADER ? "VERTEX" : "FRAGMENT";
+      console.error(`[shader] ${kind} compile error:\n` + gl.getShaderInfoLog(sh) +
+                    "\n--- SOURCE ---\n" + addLineNumbers(src));
+    }
+    return sh;
+  }
+  function createProgram(vsSrc, fsSrc) {
+    const p = gl.createProgram();
+    gl.attachShader(p, compileShader(gl.VERTEX_SHADER, vsSrc));
+    gl.attachShader(p, compileShader(gl.FRAGMENT_SHADER, fsSrc));
+    gl.linkProgram(p);
+    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) {
+      console.error("[shader] program link error:\n" + gl.getProgramInfoLog(p));
+    }
+    return p;
+  }
+  function uniforms(prog, names) {
+    const o = {};
+    for (const n of names) o[n] = gl.getUniformLocation(prog, n);
+    return o;
+  }
+
+  // ==========================================================================
+  // GLSL sources
+  // ==========================================================================
+  const QUAD_VS = `#version 300 es
+  in vec2 a_pos;
+  out vec2 v_uv;
+  void main() {
+    v_uv = a_pos * 0.5 + 0.5;
+    gl_Position = vec4(a_pos, 0.0, 1.0);
+  }`;
+
+  // Wave propagation: leapfrog + damping + Laplacian, with two injection slots.
+  // State texture: .r = current height, .g = previous height.
+  const WAVE_FS = `#version 300 es
+  precision highp float;
+  in vec2 v_uv;
+  out vec4 outColor;
+  uniform sampler2D u_state;
+  uniform float u_texel;        // 1 / RES
+  uniform float u_res;          // RES
+  uniform float u_c;            // wave speed
+  uniform float u_damping;
+  // primary slot (mouse drag / click / rain drop)
+  uniform vec2  u_pos;          // UV
+  uniform float u_amp;
+  uniform float u_sigma;        // pixels
+  // wormhole slot
+  uniform vec2  u_pos2;         // UV
+  uniform float u_amp2;
+  uniform float u_ring_radius;  // UV (= pixels / canvas.width)
+  void main() {
+    vec2 uv = v_uv;
+    float t = u_texel;
+    vec4 s  = texture(u_state, uv);
+    float h = s.r;               // current
+    float p = s.g;               // previous
+    float l = texture(u_state, uv - vec2(t, 0.0)).r;
+    float r = texture(u_state, uv + vec2(t, 0.0)).r;
+    float d = texture(u_state, uv - vec2(0.0, t)).r;
+    float u = texture(u_state, uv + vec2(0.0, t)).r;
+    float lap = (l + r + d + u) - 4.0 * h;          // 4-neighbour Laplacian
+    float vel = (h - p) * u_damping;
+    float hn  = h + vel + u_c * u_c * lap;          // Δt = 1
+    hn -= 0.003 * h;   // gentle restoring force toward rest: bounds DC drift /
+                       // volume accumulation under sustained input (rain, holds)
+
+    // Primary Gaussian injection (pixel-space sigma)
+    vec2 dd = (uv - u_pos) * u_res;
+    hn += u_amp * exp(-dot(dd, dd) / (2.0 * u_sigma * u_sigma));
+
+    // Wormhole ring injection (pixel-space; sigma^2 = 25 => ~5px thick)
+    if (u_amp2 != 0.0) {
+      vec2 d2 = (uv - u_pos2) * u_res;
+      float rr  = length(d2);
+      float rad = u_ring_radius * u_res;
+      hn += u_amp2 * exp(-pow(rr - rad, 2.0) / (2.0 * 25.0));
+    }
+
+    outColor = vec4(hn, h, 0.0, 1.0);   // new current, old current -> next prev
+  }`;
+
+  // Caustics: a grid of points displaced by surface refraction, additively
+  // blended. Normals are computed inline here from the height FBO (±1px diff).
+  const CAUSTIC_VS = `#version 300 es
+  in vec2 a_uv;
+  uniform sampler2D u_state;
+  uniform float u_texel;
+  void main() {
+    float t = u_texel;
+    float hL = texture(u_state, a_uv - vec2(t, 0.0)).r;
+    float hR = texture(u_state, a_uv + vec2(t, 0.0)).r;
+    float hD = texture(u_state, a_uv - vec2(0.0, t)).r;
+    float hU = texture(u_state, a_uv + vec2(0.0, t)).r;
+    vec3 N = normalize(vec3(-(hR - hL), -(hU - hD), 1.0));
+    vec2 pos = a_uv + N.xy * 0.3;       // refractive convergence
+    gl_Position = vec4(pos * 2.0 - 1.0, 0.0, 1.0);
+    gl_PointSize = 1.0;
+  }`;
+
+  const CAUSTIC_FS = `#version 300 es
+  precision highp float;
+  out vec4 outColor;
+  void main() {
+    outColor = vec4(vec3(0.05), 1.0);   // accumulates where photons converge
+  }`;
+
+  // Composite: normals (inline), caustic floor, depth/reflection lerp,
+  // chromatic refraction, Fresnel, plus oil-slick override.
+  // Composite: procedural sky reflection + sun glint, refracted tiled floor seen
+  // through a Beer-Lambert water volume, sharpened caustics, micro-ripple shimmer.
+  const COMPOSITE_FS = `#version 300 es
+  precision highp float;
+  in vec2 v_uv;
+  out vec4 outColor;
+  uniform sampler2D u_state;
+  uniform sampler2D u_caustic;
+  uniform float u_texel;
+  uniform float u_causticBrightness;
+  uniform bool  u_chromatic;
+  uniform bool  u_oil;
+  uniform bool  u_frozen;
+  uniform float u_time;
+
+  const vec3 SUN_DIR = normalize(vec3(0.30, 0.22, 0.90));
+
+  vec3 hsv2rgb(vec3 c) {
+    vec4 K = vec4(1.0, 2.0 / 3.0, 1.0 / 3.0, 3.0);
+    vec3 p = abs(fract(c.xxx + K.xyz) * 6.0 - K.www);
+    return c.z * mix(K.xxx, clamp(p - K.xxx, 0.0, 1.0), c.y);
+  }
+
+  // cheap value noise for micro-ripples + per-tile shade
+  float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+  float noise(vec2 p) {
+    vec2 i = floor(p), f = fract(p);
+    float a = hash(i), b = hash(i + vec2(1.0, 0.0));
+    float c = hash(i + vec2(0.0, 1.0)), d = hash(i + vec2(1.0, 1.0));
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+  }
+
+  vec3 skyColor(vec3 dir, vec3 tint) {
+    vec3 d = normalize(dir);
+    float t = clamp(d.z, 0.0, 1.0);
+    vec3 horizon = mix(tint, vec3(1.0), 0.45) * 1.05;
+    vec3 zenith  = tint * 0.6;
+    vec3 col = mix(horizon, zenith, t);
+    float s = max(dot(d, SUN_DIR), 0.0);
+    col += vec3(1.0, 0.96, 0.82) * pow(s, 400.0) * 5.0;  // sun core
+    col += vec3(1.0, 0.92, 0.78) * pow(s, 10.0)  * 0.12; // soft halo
+    return col;
+  }
+
+  vec3 floorColor(vec2 p, vec3 base) {
+    vec2 g = p * 9.0;
+    vec2 f = abs(fract(g) - 0.5);
+    float grout = smoothstep(0.42, 0.5, max(f.x, f.y));
+    float v = noise(floor(g)) * 0.18;
+    vec3 tile = base * (0.85 + v);
+    return mix(tile, base * 0.5, grout);
+  }
+
+  void main() {
+    vec2 uv = v_uv;
+    float t = u_texel;
+    float hC = texture(u_state, uv).r;
+    float hL = texture(u_state, uv - vec2(t, 0.0)).r;
+    float hR = texture(u_state, uv + vec2(t, 0.0)).r;
+    float hD = texture(u_state, uv - vec2(0.0, t)).r;
+    float hU = texture(u_state, uv + vec2(0.0, t)).r;
+    vec3 N = normalize(vec3(-(hR - hL), -(hU - hD), 1.0));
+
+    // micro-ripple shimmer so even calm water still moves
+    float n1 = noise(uv * 130.0 + u_time * 0.30);
+    float n2 = noise(uv * 130.0 - u_time * 0.27 + 7.3);
+    N = normalize(N + vec3(n1 - 0.5, n2 - 0.5, 0.0) * 0.05);
+
+    // palettes (lerp to ice when frozen)
+    float fz = u_frozen ? 1.0 : 0.0;
+    vec3 skyTint   = mix(vec3(0.35, 0.62, 0.95), vec3(0.80, 0.90, 0.98), fz);
+    vec3 floorBase = mix(vec3(0.05, 0.24, 0.34), vec3(0.58, 0.74, 0.84), fz);
+    vec3 absorb    = mix(vec3(0.90, 0.42, 0.22), vec3(0.45, 0.30, 0.25), fz); // red absorbed most
+
+    // caustics: sharpen + boost, suppress flat-water speckle (pow > 1)
+    vec3 caustic;
+    if (u_chromatic) {
+      float cr = texture(u_caustic, uv + N.xy * 0.030).r;
+      float cg = texture(u_caustic, uv + N.xy * 0.025).g;
+      float cb = texture(u_caustic, uv + N.xy * 0.020).b;
+      caustic = vec3(cr, cg, cb);
+    } else {
+      caustic = texture(u_caustic, uv + N.xy * 0.025).rgb;
+    }
+    caustic = pow(caustic * 1.4, vec3(1.5)) * 2.4;
+
+    // refracted floor seen through the water volume
+    // clamp height's effect so absorption can never drive the floor fully black
+    float depth = 0.55 + clamp(hC, -0.5, 0.8) * 0.6;
+    vec2 refr = N.xy * (0.06 + depth * 0.05);
+    vec3 floorCol = floorColor(uv + refr, floorBase);
+    floorCol += caustic * u_causticBrightness;
+    vec3 transmitted = floorCol * exp(-absorb * depth * 2.2); // Beer-Lambert
+
+    // sky reflection + sun specular glint
+    vec3 R = reflect(vec3(0.0, 0.0, -1.0), N);
+    vec3 sky = skyColor(R, skyTint);
+    float spec = pow(max(dot(R, SUN_DIR), 0.0), 220.0);
+
+    // Fresnel: flat water shows floor, steep ripples reflect sky
+    float fres = clamp(0.02 + 0.98 * pow(1.0 - max(N.z, 0.0), 4.0), 0.02, 0.92);
+
+    vec3 col;
+    if (u_oil) {
+      float hue = fract(hC * 3.0 + u_time * 0.05);
+      vec3 oil = hsv2rgb(vec3(hue, 0.85, 0.95));
+      col = mix(oil, sky, fres * 0.5) + caustic * u_causticBrightness * 0.4 + spec;
+    } else {
+      col = mix(transmitted, sky, fres);
+      col += spec * vec3(1.0, 0.97, 0.85) * mix(3.0, 1.5, fz);
+    }
+
+    col = pow(clamp(col, 0.0, 1.0), vec3(0.9)); // gentle gamma lift
+    outColor = vec4(col, 1.0);
+  }`;
+
+  // ==========================================================================
+  // Programs + uniform locations
+  // ==========================================================================
+  const waveProgram = createProgram(QUAD_VS, WAVE_FS);
+  const causticProgram = createProgram(CAUSTIC_VS, CAUSTIC_FS);
+  const compositeProgram = createProgram(QUAD_VS, COMPOSITE_FS);
+
+  const waveU = uniforms(waveProgram,
+    ["u_state", "u_texel", "u_res", "u_c", "u_damping",
+     "u_pos", "u_amp", "u_sigma", "u_pos2", "u_amp2", "u_ring_radius"]);
+  const causticU = uniforms(causticProgram, ["u_state", "u_texel"]);
+  const compositeU = uniforms(compositeProgram,
+    ["u_state", "u_caustic", "u_texel",
+     "u_causticBrightness", "u_chromatic", "u_oil", "u_frozen", "u_time"]);
+
+  // ==========================================================================
+  // Geometry
+  // ==========================================================================
+  // Full-screen quad
+  const quadVAO = gl.createVertexArray();
+  gl.bindVertexArray(quadVAO);
+  const quadBuf = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, quadBuf);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([
+    -1, -1, 1, -1, -1, 1,
+    -1, 1, 1, -1, 1, 1,
+  ]), gl.STATIC_DRAW);
+  {
+    const loc = gl.getAttribLocation(waveProgram, "a_pos"); // same name/loc across quad progs
+    gl.enableVertexAttribArray(loc);
+    gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+  }
+  gl.bindVertexArray(null);
+
+  // Caustic point mesh (rebuildable for the slow-GPU fallback)
+  let causticVAO = null, causticBuf = null, causticCount = 0, causticN = 0;
+  function buildCausticMesh(n) {
+    if (causticVAO) { gl.deleteVertexArray(causticVAO); gl.deleteBuffer(causticBuf); }
+    causticN = n;
+    const data = new Float32Array(n * n * 2);
+    let k = 0;
+    for (let j = 0; j < n; j++) {
+      for (let i = 0; i < n; i++) {
+        data[k++] = (i + 0.5) / n;
+        data[k++] = (j + 0.5) / n;
+      }
+    }
+    causticVAO = gl.createVertexArray();
+    gl.bindVertexArray(causticVAO);
+    causticBuf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, causticBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
+    const loc = gl.getAttribLocation(causticProgram, "a_uv");
+    gl.enableVertexAttribArray(loc);
+    gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+    gl.bindVertexArray(null);
+    causticCount = n * n;
+  }
+  function rebuildCausticMesh(n) { buildCausticMesh(n); }
+  buildCausticMesh(256);
+
+  // ==========================================================================
+  // Framebuffers
+  // ==========================================================================
+  function createFBO(internal, type, filter) {
+    const tex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, internal, RES, RES, 0, gl.RGBA, type, null);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    const fbo = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+    const status = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
+    if (status !== gl.FRAMEBUFFER_COMPLETE) {
+      console.error("[fbo] incomplete framebuffer: 0x" + status.toString(16));
+    }
+    // start cleared to zero
+    gl.clearColor(0, 0, 0, 1);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    return { tex, fbo };
+  }
+
+  let stateRead = createFBO(STATE_INTERNAL, STATE_TYPE, gl.NEAREST);
+  let stateWrite = createFBO(STATE_INTERNAL, STATE_TYPE, gl.NEAREST);
+  const causticFBO = createFBO(gl.RGBA8, gl.UNSIGNED_BYTE, gl.NEAREST);
+
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+
+  // ==========================================================================
+  // Interaction state
+  // ==========================================================================
+  // primary injection slot (consumed once per frame)
+  const primary = { x: 0.5, y: 0.5, amp: 0.0, sigma: 8.0 };
+
+  // modes
+  let rain = false, oil = false, frozen = false, chromatic = true;
+  let chromaticSaved = true;          // saved when oil takes over C
+  let wormholeActive = false;
+  let ringRadius = 80;                // pixels; advanced in rAF, gated by !frozen
+
+  // pointer drag tracking
+  let isDown = false, downTime = 0, downClientX = 0, downClientY = 0, maxMove = 0;
+  let lastUV = [0.5, 0.5], lastMoveT = 0;
+
+  function toUV(clientX, clientY) {
+    const rect = canvas.getBoundingClientRect();
+    const x = (clientX - rect.left) / rect.width;
+    const y = (clientY - rect.top) / rect.height;
+    return [x, 1.0 - y];              // flip y into GL/UV space
+  }
+
+  canvas.addEventListener("pointerdown", (e) => {
+    canvas.setPointerCapture(e.pointerId);
+    isDown = true;
+    downTime = performance.now();
+    downClientX = e.clientX; downClientY = e.clientY;
+    maxMove = 0;
+    lastUV = toUV(e.clientX, e.clientY);
+    lastMoveT = downTime;
+    e.preventDefault();
+  });
+
+  canvas.addEventListener("pointermove", (e) => {
+    if (!isDown) return;
+    const now = performance.now();
+    const uv = toUV(e.clientX, e.clientY);
+    const dxC = e.clientX - downClientX, dyC = e.clientY - downClientY;
+    maxMove = Math.max(maxMove, Math.hypot(dxC, dyC));
+
+    const dt = Math.max((now - lastMoveT) / 1000, 1e-3);
+    const dPx = Math.hypot(uv[0] - lastUV[0], uv[1] - lastUV[1]) * RES;
+    const speed = dPx / dt;          // pixels / second
+    primary.x = uv[0]; primary.y = uv[1];
+    primary.amp = Math.min(Math.max(speed * 0.002, 0.0), 0.8);
+    primary.sigma = 6.0;
+
+    lastUV = uv; lastMoveT = now;
+    e.preventDefault();
+  });
+
+  function endPointer(e) {
+    if (!isDown) return;
+    isDown = false;
+    const dur = performance.now() - downTime;
+    if (maxMove < 6) {               // treat as a click/tap, not a drag
+      const uv = toUV(e.clientX, e.clientY);
+      let amp;
+      if (dur < 200) amp = 0.3;
+      else if (dur < 800) amp = 0.3 + (dur - 200) / 600 * (1.0 - 0.3);
+      else amp = 1.0;
+      primary.x = uv[0]; primary.y = uv[1];
+      primary.amp = amp; primary.sigma = 8.0;
+    }
+    e.preventDefault();
+  }
+  canvas.addEventListener("pointerup", endPointer);
+  canvas.addEventListener("pointercancel", endPointer);
+
+  // ----- keyboard modes -----
+  const sEl = {
+    rain: document.getElementById("s-rain"),
+    oil: document.getElementById("s-oil"),
+    worm: document.getElementById("s-worm"),
+    freeze: document.getElementById("s-freeze"),
+    chrom: document.getElementById("s-chrom"),
+  };
+  function setStatus(el, on) {
+    el.textContent = on ? "on" : "off";
+    el.className = on ? "on" : "off";
+  }
+  function refreshStatus() {
+    setStatus(sEl.rain, rain);
+    setStatus(sEl.oil, oil);
+    setStatus(sEl.worm, wormholeActive);
+    setStatus(sEl.freeze, frozen);
+    setStatus(sEl.chrom, chromatic);
+  }
+
+  window.addEventListener("keydown", (e) => {
+    const k = e.key.toLowerCase();
+    if (k === "r") { rain = !rain; }
+    else if (k === "o") {
+      oil = !oil;
+      if (oil) { chromaticSaved = chromatic; chromatic = false; }
+      else { chromatic = chromaticSaved; }
+    }
+    else if (k === "c") { if (!oil) chromatic = !chromatic; }   // no-op while oil active
+    else if (k === " ") { frozen = !frozen; e.preventDefault(); }
+    else if (k === "w") {
+      if (!e.repeat) { wormholeActive = true; ringRadius = 80; }
+      e.preventDefault();
+    }
+    refreshStatus();
+  });
+  window.addEventListener("keyup", (e) => {
+    if (e.key.toLowerCase() === "w") { wormholeActive = false; }  // u_amp2 -> 0 (ring not reset)
+    refreshStatus();
+  });
+
+  // ==========================================================================
+  // Rendering passes
+  // ==========================================================================
+  function wavePass() {
+    gl.bindFramebuffer(gl.FRAMEBUFFER, stateWrite.fbo);
+    gl.viewport(0, 0, RES, RES);
+    gl.disable(gl.BLEND);
+    gl.useProgram(waveProgram);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, stateRead.tex);
+    gl.uniform1i(waveU.u_state, 0);
+    gl.uniform1f(waveU.u_texel, TEXEL);
+    gl.uniform1f(waveU.u_res, RES);
+    gl.uniform1f(waveU.u_c, WAVE_C);
+    gl.uniform1f(waveU.u_damping, DAMPING);
+    gl.uniform2f(waveU.u_pos, primary.x, primary.y);
+    gl.uniform1f(waveU.u_amp, primary.amp);
+    gl.uniform1f(waveU.u_sigma, primary.sigma);
+    gl.uniform2f(waveU.u_pos2, 0.5, 0.5);
+    gl.uniform1f(waveU.u_amp2, wormholeActive ? -0.05 : 0.0);
+    gl.uniform1f(waveU.u_ring_radius, ringRadius / RES);   // normalize px -> UV
+    gl.bindVertexArray(quadVAO);
+    gl.drawArrays(gl.TRIANGLES, 0, 6);
+
+    // swap ping-pong
+    const tmp = stateRead; stateRead = stateWrite; stateWrite = tmp;
+    primary.amp = 0.0;   // one-shot consumed
+  }
+
+  function causticPass() {
+    gl.bindFramebuffer(gl.FRAMEBUFFER, causticFBO.fbo);
+    gl.viewport(0, 0, RES, RES);
+    gl.clearColor(0, 0, 0, 1);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.ONE, gl.ONE);          // additive accumulation
+    gl.useProgram(causticProgram);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, stateRead.tex);
+    gl.uniform1i(causticU.u_state, 0);
+    gl.uniform1f(causticU.u_texel, TEXEL);
+    gl.bindVertexArray(causticVAO);
+    gl.drawArrays(gl.POINTS, 0, causticCount);
+    gl.disable(gl.BLEND);
+  }
+
+  function compositePass(timeSec) {
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, canvas.width, canvas.height);
+    gl.disable(gl.BLEND);
+    gl.useProgram(compositeProgram);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, stateRead.tex);
+    gl.uniform1i(compositeU.u_state, 0);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, causticFBO.tex);
+    gl.uniform1i(compositeU.u_caustic, 1);
+    gl.uniform1f(compositeU.u_texel, TEXEL);
+
+    gl.uniform1f(compositeU.u_causticBrightness, frozen ? 0.3 : 1.0);
+    gl.uniform1i(compositeU.u_chromatic, chromatic ? 1 : 0);
+    gl.uniform1i(compositeU.u_oil, oil ? 1 : 0);
+    gl.uniform1i(compositeU.u_frozen, frozen ? 1 : 0);
+    gl.uniform1f(compositeU.u_time, timeSec);
+
+    gl.bindVertexArray(quadVAO);
+    gl.drawArrays(gl.TRIANGLES, 0, 6);
+  }
+
+  // ==========================================================================
+  // Main loop
+  // ==========================================================================
+  let lastRainDrop = 0;
+  let frameCount = 0;
+  let lastNow = performance.now();
+  const perfSamples = [];
+  let perfDone = false;
+
+  function frame(now) {
+    const dt = now - lastNow;
+    lastNow = now;
+
+    // Rain: rAF-timed so a backgrounded tab doesn't burst on refocus.
+    if (rain && !frozen && (now - lastRainDrop) > 125) {
+      primary.x = Math.random();
+      primary.y = Math.random();
+      primary.amp = 0.3 + Math.random() * 0.4;   // 0.3 - 0.7
+      primary.sigma = 8.0;
+      lastRainDrop = now;
+    }
+
+    // Wormhole ring advance (paused while frozen).
+    if (wormholeActive && !frozen) {
+      ringRadius -= 2;
+      if (ringRadius < 20) ringRadius = 80;
+    }
+
+    // Wave step is skipped while frozen (ping-pong paused).
+    if (!frozen) wavePass();
+
+    causticPass();
+    compositePass(now * 0.001);
+
+    // --- caustic perf fallback: skip warm-up frames 0-9, measure 10-19 ---
+    frameCount++;
+    if (!perfDone) {
+      if (frameCount === 10) console.log("[perf] measuring from frame 10");
+      if (frameCount >= 10 && frameCount <= 19) perfSamples.push(dt);
+      if (frameCount === 20) {
+        const avg = perfSamples.reduce((a, b) => a + b, 0) / perfSamples.length;
+        if (avg > 16 && causticN > 128) {
+          rebuildCausticMesh(128);
+          console.log(`Caustic mesh downgraded to 128×128 (avg frame: ${avg.toFixed(2)}ms)`);
+        }
+        perfDone = true;
+      }
+    }
+
+    requestAnimationFrame(frame);
+  }
+
+  // Startup diagnostics
+  const err0 = gl.getError();
+  if (err0 !== gl.NO_ERROR) console.error("[init] gl.getError = 0x" + err0.toString(16));
+  console.log(`[init] WebGL2 ready — ${RES}×${RES} ${isMobile ? "(mobile)" : "(desktop)"}, state format: ${FLOAT_LABEL}`);
+
+  refreshStatus();
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
